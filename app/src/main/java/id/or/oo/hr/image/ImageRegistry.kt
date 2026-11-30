@@ -3,7 +3,7 @@ package id.or.oo.hr.image
 import org.json.JSONObject
 import java.net.URL
 
-data class ImageBuild(val tag: String, val version: String)
+data class ImageBuild(val tag: String, val version: String, val manifestDigest: String? = null)
 
 fun interface ImageRegistry {
     fun resolve(tag: String): ImageBuild

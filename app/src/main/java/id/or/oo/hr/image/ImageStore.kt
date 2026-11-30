@@ -18,7 +18,14 @@ import java.io.StringReader
 import java.io.StringWriter
 import java.util.Properties
 
-data class InstalledImage(val reference: String, val buildTag: String, val version: String, val installedAt: Long, val alias: String)
+data class InstalledImage(
+    val reference: String,
+    val buildTag: String,
+    val version: String,
+    val installedAt: Long,
+    val alias: String,
+    val manifestDigest: String? = null,
+)
 
 class ImageStore(
     private val command: DistroCommand,
@@ -50,6 +57,7 @@ class ImageStore(
         val starting: String? = null,
     )
 
+    private val installInspector = InstallInspector(command)
     private val lock = Any()
 
     private var record = load()
@@ -193,6 +201,7 @@ class ImageStore(
             append("pr-cli exited with $code.")
             return false
         }
+        if (!verifyInstalledManifest(Hermes.CONTAINER, build.manifestDigest)) return false
         val image = InstalledImage(reference, build.tag, build.version, clock(), Hermes.CONTAINER)
         commit(Record(image, null, null, null))
         publish()
@@ -212,13 +221,20 @@ class ImageStore(
         val target = aliasFor(latest)
         val reference = "${Hermes.REPOSITORY}:${latest.tag}"
         val before = snapshot()
-        val reusable = before.previous?.takeIf { it.alias == target && present(target) }
-            ?: before.pending?.takeIf { it.alias == target && present(target) }
-                ?.let { InstalledImage(reference, latest.tag, latest.version, clock(), target) }
-        if (reusable != null) return switchTo(reusable, back = false)
+        val previous = before.previous?.takeIf { it.alias == target }
+        val pending = before.pending?.takeIf { it.alias == target }
+        val expected = latest.manifestDigest ?: pending?.build?.manifestDigest ?: previous?.manifestDigest
+        if (previous != null || pending != null) {
+            val observation = inspectOci(target) ?: return false
+            if (observation.state == InstallState.Ready) {
+                if (!matchesManifest(target, observation, expected)) return false
+                val reusable = previous ?: InstalledImage(reference, latest.tag, latest.version, clock(), target)
+                return switchTo(reusable.copy(manifestDigest = observation.manifestDigest), back = false)
+            }
+        }
         val older = before.pending?.takeIf { it.alias != target && it.alias != before.current?.alias && it.alias != before.previous?.alias }
-        if (older != null && onDisk(older.alias) && !removed(older.alias)) return false
-        commit(snapshot().copy(pending = Pending(target, latest)))
+        if (older != null && !removeIfPresent(older.alias)) return false
+        commit(snapshot().copy(pending = Pending(target, latest.copy(manifestDigest = expected))))
         _interrupted.value = null
         append("Installing $reference as $target…")
         val code = command.run(listOf("install", reference, "--override-alias", target), ::append)
@@ -226,7 +242,10 @@ class ImageStore(
             append("pr-cli exited with $code.")
             return false
         }
-        val switched = switchTo(InstalledImage(reference, latest.tag, latest.version, clock(), target), back = false)
+        val observed = inspectOci(target) ?: return false
+        if (!matchesManifest(target, observed, expected)) return false
+        val image = InstalledImage(reference, latest.tag, latest.version, clock(), target, observed.manifestDigest)
+        val switched = switchTo(image, back = false)
         clearCache()
         return switched
     }
@@ -234,7 +253,9 @@ class ImageStore(
     private suspend fun switchingBack(): Boolean {
         if (!olderSettled()) return false
         if (blocked()) return false
-        return switchTo(snapshot().previous ?: return false, back = true)
+        val previous = snapshot().previous ?: return false
+        if (!verifyInstalledManifest(previous.alias, previous.manifestDigest)) return false
+        return switchTo(previous, back = true)
     }
 
     private fun blocked(): Boolean {
@@ -294,14 +315,10 @@ class ImageStore(
             commit(known.copy(older = null))
             return true
         }
-        if (onDisk(older.alias)) {
-            append("Removing ${older.alias}…")
-            val code = command.run(listOf("remove", older.alias), ::append)
-            if (code != 0) {
-                append("pr-cli exited with $code.")
-                if (files.containerDir(older.alias).exists()) return false
-            }
-        }
+        val observed = inspectOci(older.alias) ?: return false
+        if (observed.state != InstallState.Absent && !removed(older.alias) &&
+            inspectOci(older.alias)?.state != InstallState.Absent
+        ) return false
         commit(snapshot().copy(older = null))
         append("Removed the older image (${older.tag}).")
         return true
@@ -321,10 +338,44 @@ class ImageStore(
         if (blocked()) return false
         val known = snapshot()
         val pending = known.pending?.takeIf { interruptedOf(known) != null } ?: return false
-        if (onDisk(pending.alias) && !removed(pending.alias)) return false
+        if (!removeIfPresent(pending.alias)) return false
         commit(snapshot().copy(pending = null))
         append("Removed ${pending.build.tag}.")
         return true
+    }
+
+    private suspend fun inspectOci(alias: String): InstallObservation? = try {
+        installInspector.inspect(alias).also {
+            check(it.source != "legacy") { "Install inspection found a legacy install for $alias." }
+            check(it.state != InstallState.Busy) { "An install operation for $alias is busy. Try again once it finishes." }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: IllegalStateException) {
+        append(e.message ?: "Install inspection failed.")
+        null
+    }
+
+    private suspend fun verifyInstalledManifest(alias: String, expected: String?): Boolean {
+        if (expected == null) return true
+        return matchesManifest(alias, inspectOci(alias) ?: return false, expected)
+    }
+
+    private fun matchesManifest(alias: String, observation: InstallObservation, expected: String?): Boolean {
+        if (observation.state != InstallState.Ready) {
+            append("Install inspection did not find a ready image for $alias.")
+            return false
+        }
+        if (expected != null && observation.manifestDigest != expected) {
+            append("Install inspection could not confirm the expected image for $alias.")
+            return false
+        }
+        return true
+    }
+
+    private suspend fun removeIfPresent(alias: String): Boolean {
+        val observed = inspectOci(alias) ?: return false
+        return observed.state == InstallState.Absent || removed(alias)
     }
 
     private suspend fun removed(alias: String): Boolean {
@@ -410,7 +461,14 @@ class ImageStore(
         val kept = properties.image(PREVIOUS, null)?.takeIf { present(it.alias) }
         val pending = properties.getProperty(PENDING + ALIAS)?.let { alias ->
             val tag = properties.getProperty(PENDING + BUILD_TAG) ?: return@let null
-            Pending(alias, ImageBuild(tag, properties.getProperty(PENDING + VERSION).orEmpty()))
+            Pending(
+                alias,
+                ImageBuild(
+                    tag,
+                    properties.getProperty(PENDING + VERSION).orEmpty(),
+                    properties.getProperty(PENDING + MANIFEST_DIGEST),
+                ),
+            )
         }
         val older = properties.getProperty(OLDER + ALIAS)?.let { alias ->
             Older(alias, properties.getProperty(OLDER + BUILD_TAG) ?: return@let null)
@@ -428,6 +486,7 @@ class ImageStore(
         version = getProperty(prefix + VERSION) ?: return null,
         installedAt = getProperty(prefix + INSTALLED_AT)?.toLongOrNull() ?: return null,
         alias = getProperty(prefix + ALIAS) ?: defaultAlias ?: return null,
+        manifestDigest = getProperty(prefix + MANIFEST_DIGEST),
     )
 
     private fun readRecord(): Properties? {
@@ -446,6 +505,7 @@ class ImageStore(
                     setProperty(PENDING + ALIAS, it.alias)
                     setProperty(PENDING + BUILD_TAG, it.build.tag)
                     setProperty(PENDING + VERSION, it.build.version)
+                    it.build.manifestDigest?.let { digest -> setProperty(PENDING + MANIFEST_DIGEST, digest) }
                 }
                 next.older?.let {
                     setProperty(OLDER + ALIAS, it.alias)
@@ -465,6 +525,7 @@ class ImageStore(
         setProperty(prefix + VERSION, image.version)
         setProperty(prefix + INSTALLED_AT, image.installedAt.toString())
         setProperty(prefix + ALIAS, image.alias)
+        image.manifestDigest?.let { setProperty(prefix + MANIFEST_DIGEST, it) }
     }
 
     private companion object {
@@ -478,6 +539,7 @@ class ImageStore(
         const val MARKER_SUFFIX = ".pr-cli-installing"
         const val REFERENCE = "reference"
         const val BUILD_TAG = "build_tag"
+        const val MANIFEST_DIGEST = "manifest_digest"
         const val VERSION = "version"
         const val INSTALLED_AT = "installed_at"
         const val ALIAS = "alias"
