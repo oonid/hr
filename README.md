@@ -8,7 +8,7 @@ Status: in development. Design: [docs/design/hr-app.md](docs/design/hr-app.md).
 
 ## Build
 
-Needs JDK 17, the Android SDK (API 36) with the NDK and CMake 3.22.1, and an arm64-v8a phone.
+Needs JDK 17, the Android SDK (API 36) with NDK 27.2.12479018 (pr pins it) and CMake 3.22.1, and an arm64-v8a phone.
 
 ```bash
 git clone https://github.com/oonid/hr.git
