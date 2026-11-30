@@ -25,6 +25,9 @@ jobs:
         distribution: 'temurin'
         cache: 'gradle'
 
+    - name: Install the NDK
+      run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018"'
+
     - name: Run unit tests
       run: ./gradlew :app:testDebugUnitTest
 
