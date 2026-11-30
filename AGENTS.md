@@ -10,6 +10,7 @@ under PRoot, on the engine of oonid/pr.
 - Kotlin and Compose; JDK 17; AGP 9.4.1 with its built-in Kotlin, Kotlin 2.4.21, Gradle 9.8.2,
   Compose BOM 2026.09.00 (the versions pr's modules need)
 - pr's `:proot-engine`, `:termlib` and `:session-core` come from the `vendor/pr` submodule
+- pr's native modules pin NDK 27.2.12479018; CI installs it with `sdkmanager`
 - Design: `docs/design/hr-app.md`; plans: `docs/plans/`
 
 ## Privacy Policy
