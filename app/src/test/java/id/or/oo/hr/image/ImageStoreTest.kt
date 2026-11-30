@@ -38,12 +38,26 @@ class ImageStoreTest {
     private var registry = ImageRegistry { build }
 
     private val command = DistroCommand { args, onLine ->
+        if (args.first() == "inspect-install") {
+            val alias = args[1]
+            val state = when {
+                marker(alias).exists() -> "interrupted"
+                files.rootfs(alias).isDirectory -> "ready"
+                files.containerDir(alias).exists() -> "interrupted"
+                else -> "absent"
+            }
+            onLine(inspection(state, alias))
+            return@DistroCommand 0
+        }
         calls += args
         gate?.await()
         when (args.first()) {
             "install" -> {
                 onLine("Downloading OCI layer sha256:edab979e...")
-                if (exitCode == 0) files.rootfs(args[3]).mkdirs()
+                if (exitCode == 0) {
+                    files.rootfs(args[3]).mkdirs()
+                    marker(args[3]).delete()
+                }
             }
             "remove" -> if (exitCode == 0) {
                 files.containerDir(args[1]).deleteRecursively()
@@ -135,7 +149,7 @@ class ImageStoreTest {
     }
 
     private fun writeRecord(vararg extra: String) {
-        files.imageRecord.parentFile.mkdirs()
+        checkNotNull(files.imageRecord.parentFile).mkdirs()
         files.imageRecord.writeText(
             (listOf("reference=ghcr.io/oonid/hermes-agent:v1", "build_tag=v1", "version=v0.22.3", "installed_at=1") + extra)
                 .joinToString("\n"),
@@ -385,10 +399,13 @@ class ImageStoreTest {
     private val v2 = ImageBuild("v2", "v0.23.0")
     private val v3 = ImageBuild("v3", "v0.24.0")
 
-    private fun installedV1(vararg extra: String): ImageStore {
+    private fun installedV1(
+        vararg extra: String,
+        command: DistroCommand = this.command,
+    ): ImageStore {
         writeRecord(*extra)
         files.rootfs("hermes").mkdirs()
-        return store()
+        return store(command = command)
     }
 
     private fun previousRecord(alias: String, tag: String) = arrayOf(
@@ -654,6 +671,235 @@ class ImageStoreTest {
         assertNull(store().interrupted.value)
     }
 
+    private fun pendingV2WithInspection(exitCode: Int, vararg replies: String): ImageStore {
+        var inspected = false
+        return installedV1(
+            "pending.alias=hermes-v2",
+            "pending.build_tag=v2",
+            "pending.version=v0.23.0",
+            command = DistroCommand { args, onLine ->
+                if (args.first() == "inspect-install" && !inspected) {
+                    inspected = true
+                    calls += args
+                    replies.forEach(onLine)
+                    exitCode
+                } else {
+                    command.run(args, onLine)
+                }
+            },
+        )
+    }
+
+    private fun inspection(
+        state: String,
+        alias: String = "hermes-v2",
+        schema: Int = 1,
+        manifestDigest: String? = null,
+        source: String? = if (state == "absent") null else "oci",
+    ): String {
+        val reference = if (state == "ready") "\"ghcr.io/oonid/hermes-agent:v2\"" else "null"
+        val architecture = if (state == "ready") "\"arm64\"" else "null"
+        val sourceValue = source?.let { "\"$it\"" } ?: "null"
+        val provenance = manifestDigest?.let { """{"manifest_digest":"$it"}""" } ?: "null"
+        return """{"schema":$schema,"alias":"$alias","state":"$state","source":$sourceValue,"reference":$reference,"architecture":$architecture,"provenance":$provenance}"""
+    }
+
+    @Test
+    fun pendingUpdateUsesPrInspectionToReuseAReadyInstall() {
+        val store = pendingV2WithInspection(0, inspection("ready"))
+
+        assertTrue(store.update(v2))
+        store.awaitIdle()
+
+        assertEquals(listOf(listOf("inspect-install", "hermes-v2", "--json")), calls)
+        assertEquals("hermes-v2", store.installed.value?.alias)
+        assertEquals("hermes", store.previous.value?.alias)
+        assertNull(store.interrupted.value)
+        assertEquals(1, restarts.get())
+    }
+
+    @Test
+    fun busyPendingUpdateKeepsTheActiveDeploymentAndPendingRecord() {
+        val store = pendingV2WithInspection(0, inspection("busy"))
+        val before = files.imageRecord.readText()
+
+        assertTrue(store.update(v2))
+        store.awaitIdle()
+
+        assertEquals(listOf(listOf("inspect-install", "hermes-v2", "--json")), calls)
+        assertEquals(before, files.imageRecord.readText())
+        assertEquals("hermes", store.installed.value?.alias)
+        assertEquals(v2, store.interrupted.value)
+        assertFalse(store.operation.value!!.succeeded)
+        assertEquals(0, restarts.get())
+    }
+
+    @Test
+    fun interruptedPendingUpdateUsesTheExistingInstallRetry() {
+        val store = pendingV2WithInspection(0, inspection("interrupted"))
+
+        assertTrue(store.update(v2))
+        store.awaitIdle()
+
+        assertEquals(
+            listOf(
+                listOf("inspect-install", "hermes-v2", "--json"),
+                listOf("install", "ghcr.io/oonid/hermes-agent:v2", "--override-alias", "hermes-v2"),
+                listOf("clear-cache"),
+            ),
+            calls,
+        )
+        assertEquals("hermes-v2", store.installed.value?.alias)
+        assertNull(store.interrupted.value)
+    }
+
+    @Test
+    fun inspectionErrorsKeepDeploymentRecordsAndProfileData() {
+        val profile = File(files.profileDir, "config.yaml").apply {
+            parentFile!!.mkdirs()
+            writeText("model: x\n")
+        }
+        val failures = listOf(
+            1 to listOf("""{"schema":1,"error":{"code":"INSTALL_INSPECTION_FAILED"}}"""),
+            0 to listOf(inspection("ready", schema = 2)),
+            0 to listOf(inspection("ready", alias = "hermes-other")),
+            0 to listOf(inspection("ready"), "{}"),
+            0 to listOf(inspection("ready") + "{}"),
+            0 to listOf(inspection("ready", manifestDigest = "malformed")),
+            0 to listOf(inspection("ready", source = "legacy")),
+            0 to listOf("{"),
+            1 to emptyList(),
+        )
+        for ((code, replies) in failures) {
+            resetCounts()
+            val store = pendingV2WithInspection(code, *replies.toTypedArray())
+            val before = files.imageRecord.readText()
+
+            assertTrue(store.update(v2))
+            store.awaitIdle()
+
+            assertEquals(listOf(listOf("inspect-install", "hermes-v2", "--json")), calls)
+            assertEquals(before, files.imageRecord.readText())
+            assertEquals("hermes", store.installed.value?.alias)
+            assertEquals(v2, store.interrupted.value)
+            assertEquals("model: x\n", profile.readText())
+            assertFalse(store.operation.value!!.succeeded)
+            assertEquals(0, restarts.get())
+        }
+    }
+
+    @Test
+    fun aReadyPendingImageMustMatchAKnownExpectedManifest() {
+        val expected = "sha256:" + "1".repeat(64)
+        val different = "sha256:" + "2".repeat(64)
+        for (observed in listOf(null, different)) {
+            resetCounts()
+            val store = pendingV2WithInspection(0, inspection("ready", manifestDigest = observed))
+            val before = files.imageRecord.readText()
+
+            assertTrue(store.update(v2.copy(manifestDigest = expected)))
+            store.awaitIdle()
+
+            assertEquals(listOf(listOf("inspect-install", "hermes-v2", "--json")), calls)
+            assertEquals(before, files.imageRecord.readText())
+            assertEquals("hermes", store.installed.value?.alias)
+            assertEquals(0, restarts.get())
+            assertFalse(store.operation.value!!.succeeded)
+        }
+    }
+
+    @Test
+    fun aReadyPendingImageWithAMatchingDigestCanBeReused() {
+        val digest = "sha256:" + "1".repeat(64)
+        val store = pendingV2WithInspection(0, inspection("ready", manifestDigest = digest))
+
+        assertTrue(store.update(v2.copy(manifestDigest = digest)))
+        store.awaitIdle()
+
+        assertEquals(listOf(listOf("inspect-install", "hermes-v2", "--json")), calls)
+        assertEquals("hermes-v2", store.installed.value?.alias)
+        assertEquals(1, restarts.get())
+    }
+
+    @Test
+    fun aFreshUpdateWithTheWrongDigestRetainsThePendingExpectation() {
+        val expected = "sha256:" + "1".repeat(64)
+        val different = "sha256:" + "2".repeat(64)
+        val store = installedV1(command = DistroCommand { args, onLine ->
+            if (args.first() == "inspect-install") {
+                calls += args
+                onLine(inspection("ready", manifestDigest = different))
+                0
+            } else {
+                command.run(args, onLine)
+            }
+        })
+
+        assertTrue(store.update(v2.copy(manifestDigest = expected)))
+        store.awaitIdle()
+
+        assertEquals(
+            listOf(
+                listOf("install", "ghcr.io/oonid/hermes-agent:v2", "--override-alias", "hermes-v2"),
+                listOf("inspect-install", "hermes-v2", "--json"),
+            ),
+            calls,
+        )
+        assertEquals("hermes", store.installed.value?.alias)
+        assertEquals(expected, store().interrupted.value?.manifestDigest)
+        assertFalse(store.operation.value!!.succeeded)
+        assertEquals(0, restarts.get())
+    }
+
+    @Test
+    fun anUpdatedImageKeepsItsManifestAcrossRollbackAndReload() {
+        val digest = "sha256:" + "1".repeat(64)
+        var observed = digest
+        val inspecting = DistroCommand { args, onLine ->
+            if (args == listOf("inspect-install", "hermes-v2", "--json")) {
+                onLine(inspection("ready", manifestDigest = observed))
+                0
+            } else {
+                command.run(args, onLine)
+            }
+        }
+        val store = installedV1(command = inspecting)
+
+        assertTrue(store.update(v2))
+        store.awaitIdle()
+        assertEquals(digest, store.installed.value?.manifestDigest)
+        assertNull(store.previous.value?.manifestDigest)
+        assertTrue(store.switchBack())
+        store.awaitIdle()
+
+        val reopened = store(command = inspecting)
+        assertEquals(digest, reopened.previous.value?.manifestDigest)
+        observed = "sha256:" + "2".repeat(64)
+        resetCounts()
+        assertTrue(reopened.update(v2))
+        reopened.awaitIdle()
+
+        assertEquals("hermes", reopened.installed.value?.alias)
+        assertEquals(digest, reopened.previous.value?.manifestDigest)
+        assertFalse(reopened.operation.value!!.succeeded)
+        assertEquals(0, restarts.get())
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun aBusyPendingInstallIsKeptDuringCleanup() {
+        val store = pendingV2WithInspection(0, inspection("busy"))
+        val before = files.imageRecord.readText()
+
+        assertTrue(store.removeInterrupted())
+        store.awaitIdle()
+
+        assertEquals(listOf(listOf("inspect-install", "hermes-v2", "--json")), calls)
+        assertEquals(before, files.imageRecord.readText())
+        assertEquals(v2, store.interrupted.value)
+        assertFalse(store.operation.value!!.succeeded)
+    }
+
     @Test
     fun aFinishedInstallWhoseSwitchWasLostIsReused() {
         val store = installedV1("pending.alias=hermes-v2", "pending.build_tag=v2", "pending.version=v0.23.0")
@@ -681,6 +927,7 @@ class ImageStoreTest {
 
         assertEquals(listOf(listOf("install", "ghcr.io/oonid/hermes-agent:v2", "--override-alias", "hermes-v2"), listOf("clear-cache")), calls)
         assertEquals("hermes-v2", store.installed.value?.alias)
+        assertFalse(marker("hermes-v2").exists())
     }
 
     @Test
@@ -824,7 +1071,7 @@ class ImageStoreTest {
         assertFalse(files.imageRecord.readText().contains("previous."))
     }
 
-    private fun currentV2OwingV1(): ImageStore {
+    private fun currentV2OwingV1(command: DistroCommand = this.command): ImageStore {
         writeRecord(
             "reference=ghcr.io/oonid/hermes-agent:v2",
             "build_tag=v2",
@@ -834,7 +1081,7 @@ class ImageStoreTest {
         )
         files.rootfs("hermes-v2").mkdirs()
         files.rootfs("hermes-v1").mkdirs()
-        return store()
+        return store(command = command)
     }
 
     @Test
@@ -877,11 +1124,18 @@ class ImageStoreTest {
     }
 
     @Test
-    fun anOwedRemovalWhoseContainerIsGoneIsCleared() {
-        val store = currentV2OwingV1()
+    fun aFailedOwedRemovalIsClearedWhenReinspectionShowsAbsence() {
+        val store = currentV2OwingV1(DistroCommand { args, onLine ->
+            if (args == listOf("remove", "hermes-v1")) {
+                calls += args
+                marker("hermes-v1").delete()
+                1
+            } else {
+                command.run(args, onLine)
+            }
+        })
         files.containerDir("hermes-v1").deleteRecursively()
         marker("hermes-v1").writeText("")
-        exitCode = 1
 
         store.update(v3)
         store.awaitIdle()
@@ -889,6 +1143,24 @@ class ImageStoreTest {
         assertEquals(listOf("remove", "hermes-v1"), calls.first())
         assertEquals("install", calls[1].first())
         assertFalse(files.imageRecord.readText().contains("older."))
+    }
+
+    @Test
+    fun aFailedOwedRemovalKeepsAnInterruptedAliasInTheRecord() {
+        val store = currentV2OwingV1()
+        files.containerDir("hermes-v1").deleteRecursively()
+        marker("hermes-v1").writeText("")
+        exitCode = 1
+        val before = files.imageRecord.readText()
+
+        store.update(v3)
+        store.awaitIdle()
+
+        assertEquals(listOf(listOf("remove", "hermes-v1")), calls)
+        assertEquals(before, files.imageRecord.readText())
+        assertTrue(marker("hermes-v1").exists())
+        assertEquals("hermes-v2", store.installed.value?.alias)
+        assertFalse(store.operation.value!!.succeeded)
     }
 
     @Test
